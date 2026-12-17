@@ -5,28 +5,31 @@ it ever ran. The active automation path is fully Supabase-native: Edge
 Functions, `pg_cron`, `pg_net`, and a static tracker UI on GitHub Pages.
 Historical `n8n` artifacts remain under `archive/n8n/` for reference only.
 
+## Screening modes
+
+The default mode uses title and eligibility rules. The digest favors postings from the last 72 hours, remote or Dallas–Fort Worth access, full-time work and contracts of at least three months. Missing details need manual review. Feed dates can reflect reposting.
+
+Set `JOB_SEARCH_AI_ENABLED=true` with an API key to opt into model scoring, additional email formats and reply classification. The switch does not disable direct résumé generation or pause the `process-ready-jobs` schedule. Check that schedule separately before running a trial without model charges.
+
+Keep the shared scoring code and the digest's bundled screening function in sync. Run the parity test below and deploy both consumers of the shared module when changing it.
+
 ## Architecture
 
 ```text
 pg_cron (inside Supabase Postgres)
   -> 13:00 UTC daily -> Edge Function: discover-jobs
-     1. fetch RSS/Atom feeds
-     2. normalize + dedupe into public.job_raw
-     3. keyword pre-filter (include/exclude lists)
-     4. noise heuristics (drop non-English titles; Google Alert items
-        with company "Unknown" need 2+ keyword hits)
-     5. LLM scoring: one batched OpenAI call scores survivors 1-10
-        against the candidate profile (model: AI_SCORING_MODEL secret,
-        default gpt-5.4-nano; threshold: AI_SCORE_THRESHOLD, default 7;
-        falls back to keyword-count scoring if the call fails)
-     6. promote passing jobs into public.job_applications as "To Review"
+     1. fetch 11 feeds and check seven direct employer boards
+     2. normalize listings and archive by URL, filtering direct board roles before storage
+     3. screen for target work, mandatory credentials, geography and contract length
+     4. deduplicate by employer and title and promote qualifying roles to "To Review"
+     5. leave rule-only matches unscored. Optional model scoring uses a 1–10 scale.
 
   -> 13:15 UTC daily -> Edge Function: daily-digest
-     1. summarize new jobs from the last 24 hours
-     2. summarize pipeline counts
-     3. email digest via Resend
+     1. filter the owner's last 24 hours of review cards and rank the shortlist
+     2. show five primary roles, up to 25 additional matches, pipeline counts and held alerts
+     3. deliver via Resend to the configured recipient
 
-  -> every 10 min -> Edge Function: process-ready-jobs (durable auto-tailoring)
+  -> every 10 min when enabled -> Edge Function: process-ready-jobs
      1. find jobs the user moved to the "Applying" stage lacking materials
      2. gate: skip unless a Positioning Profile is seeded
      3. atomic per-job claim (tailoring_locks) so overlapping runs can't double
@@ -43,13 +46,13 @@ User-triggered -> Edge Function: plan-submission (Phase 0, no outward actions)
 
 Gmail Apps Script -> Edge Function: ingest-application-replies (Phase 1A)
   1. forward only messages in JobReplies-labeled Gmail threads
-  2. trim signatures/quoted history and classify the reply as untrusted input
+  2. exclude known alert senders and trim the message. Without a model verdict, queue manual review with no status proposal.
   3. conservatively correlate to an existing application or leave unmatched
   4. write a pending review proposal to application_replies
   5. apply zero job status changes and perform zero outward actions
 
 Tracker UI (GitHub Pages)
-  -> move a card to "Applying" (Edit -> Status, or bulk)  ==> auto-tailored server-side
+  -> move a card to "Applying" to queue it for the separately scheduled worker
   -> OR click the AI button on a card for instant tailoring from a chosen template
   -> generated materials saved into public.resume_versions (review before sending)
 ```
@@ -69,7 +72,7 @@ facts, and the job description is treated as untrusted input.
 | Auto-tailoring on apply | `process-ready-jobs` + `pg_cron` (server-side, durable) |
 | Submission routing / review | `plan-submission` + tracker review queue (Phase 0; zero outward actions) |
 | Employer reply tracking | `ingest-application-replies` + Gmail Apps Script + tracker reply queue (Phase 1A; proposals only) |
-| Email job-alert ingestion | `ingest-email-jobs` + a Gmail Apps Script (every 4h) — LLM-extracts jobs from alert emails (Indeed/LinkedIn), runs the same scoring as RSS. Setup + script: [docs/email-ingest.md](docs/email-ingest.md). Completed messages are tracked in `ingested_email_messages`; failures cool down in `email_ingest_retries` and quarantine after five attempts so poison messages cannot block the queue. URL dedup is enforced; company+role dedup is best-effort under concurrent runs. |
+| Email job-alert ingestion | `ingest-email-jobs` + [Gmail Apps Script](docs/email-ingest.md) every four hours. The supported single-job Indeed format is parsed locally. Other formats need enabled model extraction or enter the retry queue. Message IDs prevent repeated processing. Five failed attempts trigger quarantine. |
 | Gmail auto-reply workflow | Deferred |
 | Weekly analytics workflow | Dropped |
 | VPS-hosted workflow engine | Removed |
@@ -93,11 +96,13 @@ base tables before running `supabase db push` on a brand-new project.
 supabase link --project-ref hndkhpwzvybbiagnjkdr
 
 # 2. Set project-specific function secrets
-supabase secrets set OPENAI_API_KEY=<key>
+# Keep model-based screening off unless intentionally enabled.
+supabase secrets set JOB_SEARCH_AI_ENABLED=false
+# OPENAI_API_KEY is required for model use, including separate tailoring functions.
 supabase secrets set CRON_SECRET=<random-string>
 supabase secrets set USER_ID=<auth-user-uuid>
-supabase secrets set NOTIFICATION_EMAIL=ekazee.careers@gmail.com
-supabase secrets set RESEND_API_KEY=<key>   # optional; daily-digest skips email if absent
+supabase secrets set NOTIFICATION_EMAIL=<verified-recipient>
+supabase secrets set RESEND_API_KEY=<key>   # required for delivery
 supabase secrets set AI_SCORING_MODEL=gpt-5.4-nano   # optional; discover-jobs scoring model
 supabase secrets set AI_SCORE_THRESHOLD=7            # optional; min 1-10 score to promote (code default 7)
 supabase secrets set TAILORING_MODEL=gpt-4o-mini     # optional; tailor-resume + process-ready-jobs model
@@ -131,24 +136,22 @@ Run in the SQL editor; review weekly.
 
 ```sql
 -- 1. Feed health: ALL configured feeds vs rows produced in the last 7 days.
---    A 0 row count means that feed produced nothing — investigate it.
+--    Zero new rows can reflect no eligible roles or duplicate URLs. Check source results in the logs.
 with configured(feed) as (values
-  ('RemoteOK – AI/Automation/Implementation'), ('RemoteOK – Consulting/Enablement'),
+  ('WeWorkRemotely – Product'), ('WeWorkRemotely – Other'),
   ('WeWorkRemotely – Programming'), ('WeWorkRemotely – Management/Finance'),
   ('Google Alert 1'), ('Google Alert 2'), ('Google Alert 3'), ('Google Alert 4'),
-  ('Google Alert 5'), ('Remotive'), ('Himalayas'))
+  ('Google Alert 5'), ('Remotive'), ('Himalayas'),
+  ('Direct · Harvey'), ('Direct · Ironclad'), ('Direct · Legora'),
+  ('Direct · OpenAI'), ('Direct · Zapier'), ('Direct · Ashby'), ('Direct · Notion'))
 select c.feed, count(r.id) as rows_7d
 from configured c
 left join public.job_raw r
   on r.raw_data->>'feed' = c.feed and r.created_at > now() - interval '7 days'
 group by c.feed order by rows_7d asc;
 
--- 2. Promotion volume per day (proxy for criteria tightness). NOTE: the full
---    intake-score distribution is NOT measurable here — only jobs scoring >= the
---    threshold are promoted and carry a score; rejected scores aren't stored.
---    Too few promotions/day suggests criteria/feeds too narrow; a sudden spike
---    suggests scoring too lenient. (To measure true intake %, store scores on
---    job_raw for all scored candidates — deferred.)
+-- 2. Count promotions by day. Rule-only matches have no model score.
+--    This does not measure the share of unique openings that were a fit.
 select date_trunc('day', created_at)::date as day, count(*) as promoted
 from public.job_applications
 where created_at > now() - interval '14 days'
@@ -169,25 +172,19 @@ the legal-AI 20% cap, and web-researched cover-letter personalization. See
 
 ## Verification
 
-1. Manual invoke:
-   ```powershell
-   curl -X POST https://hndkhpwzvybbiagnjkdr.supabase.co/functions/v1/discover-jobs -H "x-cron-secret: <value>"
-   ```
-2. Expect a JSON summary with `fetched`, `inserted_raw`, `filtered_out`, and `promoted_to_review`.
-3. Run it again immediately and expect duplicates to be skipped.
+1. From the repository root, run `node scripts/test-job-screening.mjs` with Node 24. The suite uses mocked dependencies and does not call external services.
+2. Use the existing authenticated function invocation path with `{"preview":true}` for discovery. Check `feeds_ok`, each board's `checked` and `eligible` counts, and `failures`. Both mail handlers also accept a preview request with sample emails.
+3. On a live run, verify `inserted_raw`, `promoted_to_review`, `duplicates_skipped`, and `llm_scoring`. Repeating an unchanged feed should add no duplicates. If promotion was interrupted, preview a recent batch with `recover_batch` set to its exact UTC creation timestamp and `preview` set to true. Review results first. Replay without preview writes eligible cards. This recovery path is owner-scoped and limited to 500 non-email rows per batch within 48 hours.
 4. Confirm cron jobs exist:
    ```sql
-   select jobid, jobname, schedule from cron.job order by jobid;
+   select jobid, jobname, schedule, active from cron.job order by jobid;
    ```
-5. Confirm cron executions:
+5. Check dispatch history, then verify the actual HTTP results in the function logs. A successful cron dispatch can still return an HTTP error.
    ```sql
-   select * from cron.job_run_details order by start_time desc limit 5;
+   select jobid, start_time, status from cron.job_run_details order by start_time desc limit 5;
    ```
-6. Invoke `daily-digest` the same way and confirm either:
-   - the email arrives when `RESEND_API_KEY` is configured, or
-   - the response reports `email_sent: false` with a `skipped_reason`.
-7. In the tracker, move a job to `Applying` and confirm a new row appears in
-   `public.resume_versions` after the auto-tailoring worker runs.
+6. Check `daily-digest` with `{"preview":true}` before a real send. Preview lists up to 30 matched roles without sending email. For scheduled delivery, check both `email_sent` and receipt in the intended inbox. Missing sender credentials or recipient configuration returns HTTP 503.
+7. Leave `process-ready-jobs` paused when testing without paid services. Test generation only when the worker, queue and model budget are ready.
 8. Click `Plan Applications` and confirm:
    - active jobs receive a current row in `public.application_submissions`
    - profile fields appear in `public.application_answers`
@@ -201,7 +198,7 @@ the legal-AI 20% cap, and web-researched cover-letter personalization. See
 - `discover-jobs` now targets the restored schema:
   - `public.job_raw.job_url` is the dedupe key
   - `public.job_applications.url` stores the job link
-  - `public.job_applications.ai_match_score` stores the numeric relevance score
+  - `public.job_applications.ai_match_score` is null for rule-only recommendations. Model scores use a 1–10 scale.
 - The browser tracker and Edge Functions now agree on those column names.
 
 ## Cost Profile
@@ -211,5 +208,5 @@ the legal-AI 20% cap, and web-researched cover-letter personalization. See
 | VPS | $0 |
 | Supabase | Free tier / project-based |
 | Email | Resend free tier |
-| LLM | Usage-based only |
+| LLM | Optional for screening and replies. Tailoring has separate model usage. |
 | Workflow engine | None |
