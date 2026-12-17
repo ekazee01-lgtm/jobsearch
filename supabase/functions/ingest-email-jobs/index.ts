@@ -11,7 +11,7 @@
 // company+role dedup prevent most duplicate cards, but company+role dedup is
 // best-effort and cannot guarantee uniqueness under a race.
 // Invoked with an x-cron-secret header; deploy with --no-verify-jwt.
-// Required secrets: CRON_SECRET, USER_ID, OPENAI_API_KEY.
+// Required secrets: CRON_SECRET, USER_ID. Set JOB_SEARCH_AI_ENABLED=true and OPENAI_API_KEY to enable model calls.
 
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { corsHeaders, createAdminClient, jsonResponse, requireCronSecret } from '../_shared/admin.ts'
@@ -63,7 +63,27 @@ type ExtractOutcome =
 // Extract jobs from one alert email. 'retry' on API/timeout/parse errors AND on
 // extractions that returned jobs but none were valid (likely mis-extraction —
 // don't acknowledge as handled). Empty jobs array is a valid 'done'.
-async function extractJobs(email: InboundEmail, apiKey: string, model: string): Promise<ExtractOutcome> {
+// Parse only the known single-job template. Unrecognized formats remain retryable.
+export function parseIndeed(email: InboundEmail): ExtractedJob | null {
+  if (!/^(?:["']?Indeed["']?\s*<donotreply@match\.indeed\.com>|donotreply@match\.indeed\.com)$/i.test((email.from ?? '').trim())) return null
+  const parts = (email.subject ?? '').split(' @ ').map(s => s.trim())
+  if (parts.length !== 2 || parts.some(v => !v || v.length > 250)) return null
+  const [title, company] = parts
+  const body = (email.body ?? '').replace(/\r/g, '')
+  const links = [...body.matchAll(/^[ \t]*View job:\s*(\S+)/gim)]
+  if (links.length !== 1 || !/^https:\/\/(?:cts|www)\.indeed\.com\/[^\s<>"]+$/i.test(links[0][1])) return null
+  const lines = body.slice(0, links[0].index).split('\n').map(s => s.trim()).filter(Boolean)
+  const pos = lines.findIndex((s,i) => s === title && lines[i+1] === company)
+  if (pos < 0) return null
+  const next = lines[pos+2] ?? ''
+  return { title, company, url: links[0][1], location: next.includes(':') ? '' : next,
+    description: lines.slice(pos).join('\n').slice(0,5000) }
+}
+
+async function extractJobs(email: InboundEmail, apiKey: string | undefined, model: string): Promise<ExtractOutcome> {
+  const job = parseIndeed(email)
+  if (job) return { status: 'done', jobs: [job] }
+  if (!apiKey) return { status: 'retry', reason: 'format_needs_ai' }
   const text = `FROM: ${email.from ?? ''}\nSUBJECT: ${email.subject ?? ''}\n\n${(email.body ?? '').slice(0, 8000)}`
   const reqBody: Record<string, unknown> = {
     model,
@@ -97,7 +117,7 @@ ${text}`,
       signal: controller.signal,
     })
     if (!res.ok) {
-      console.error(`extract failed: HTTP ${res.status}: ${await res.text()}`)
+      console.error(`extract failed: HTTP ${res.status}`)
       return { status: 'retry', reason: `extract_http_${res.status}` }
     }
     const result = await res.json()
@@ -120,12 +140,12 @@ ${text}`,
     // re-drop them and re-process the valid ones — not worth it).
     if (valid.length < parsed.jobs.length) {
       const dropped = parsed.jobs.filter((j) => !isValidJob(j))
-      console.warn(`extract dropped ${dropped.length} malformed job(s) from ${email.id}:`, JSON.stringify(dropped).slice(0, 600))
+      console.warn(`extract dropped ${dropped.length} malformed job(s) in alert`)
     }
     return { status: 'done', jobs: valid }
   } catch (err) {
-    console.error('extract error:', err)
-    return { status: 'retry', reason: err instanceof Error ? `extract_error: ${err.message}` : 'extract_error' }
+    console.error('extract error')
+    return { status: 'retry', reason: 'extract_error' }
   } finally {
     clearTimeout(timer)
   }
@@ -138,15 +158,18 @@ serve(async (req) => {
 
   try {
     const USER_ID = Deno.env.get('USER_ID')
-    const OPENAI_API_KEY = Deno.env.get('OPENAI_API_KEY')
+    const OPENAI_API_KEY = Deno.env.get('JOB_SEARCH_AI_ENABLED') === 'true' ? Deno.env.get('OPENAI_API_KEY') : undefined
     if (!USER_ID) throw new Error('Missing USER_ID')
-    if (!OPENAI_API_KEY) throw new Error('Missing OPENAI_API_KEY')
     const model = Deno.env.get('AI_SCORING_MODEL') || 'gpt-5.4-nano'
     const scoreThreshold = Number(Deno.env.get('AI_SCORE_THRESHOLD') || '7')
     const supabase = createAdminClient()
 
     const payload = await req.json().catch(() => ({}))
     const inbound: InboundEmail[] = Array.isArray(payload?.emails) ? payload.emails : []
+    if (payload?.preview === true) {
+      const parsed = inbound.slice(0, MAX_EMAILS_PER_RUN).map(parseIndeed).filter(Boolean).length
+      return jsonResponse({ success: true, preview: true, parsed, recorded: 0 })
+    }
     const uniqueInbound = new Map<string, InboundEmail>()
     for (const email of inbound) {
       if (email.id && !uniqueInbound.has(email.id)) uniqueInbound.set(email.id, email)
@@ -160,13 +183,13 @@ serve(async (req) => {
     // later messages eligible on the next run even when an earlier one is poison.
     const ids = withIds.map((e) => e.id as string)
     const { data: known, error: knownError } = await supabase
-      .from('ingested_email_messages').select('message_id').in('message_id', ids)
+      .from('ingested_email_messages').select('message_id').eq('user_id', USER_ID).in('message_id', ids)
     if (knownError) throw new Error(`completed-message lookup failed: ${knownError.message}`)
     const knownSet = new Set((known ?? []).map((r) => r.message_id))
     const { data: retryRows, error: retryError } = await supabase
       .from('email_ingest_retries')
       .select('message_id, attempt_count, next_attempt_at, quarantined_at')
-      .in('message_id', ids)
+      .eq('user_id', USER_ID).in('message_id', ids)
     if (retryError) throw new Error(`retry-state lookup failed: ${retryError.message}`)
     const retryById = new Map((retryRows ?? []).map((r) => [r.message_id, r as RetryState]))
     const now = Date.now()
@@ -205,7 +228,8 @@ serve(async (req) => {
     const rawRows = extracted.map((j) => {
       const title = (j.title ?? '').trim()
       const company = (j.company ?? '').trim()
-      const job_url = (j.url ?? '').trim() || slugUrl(company, title)
+      const link = (j.url ?? '').trim()
+      const job_url = /^https?:\/\/[^\s<>"\\]+$/i.test(link) ? link : slugUrl(company, title)
       return {
         user_id: USER_ID,
         source: 'email',
@@ -217,7 +241,7 @@ serve(async (req) => {
         status: 'To Review',
         discovery_status: 'New',
         posted_date: null,
-        raw_data: { feed: 'email', original_company: company },
+        raw_data: { feed: 'email', original_company: company, location: (j.location ?? '').trim() },
       }
     }).filter((r) => { if (seen.has(r.job_url)) return false; seen.add(r.job_url); return true })
 
@@ -232,8 +256,9 @@ serve(async (req) => {
       if (upErr) throw new Error(`job_raw upsert failed: ${upErr.message}`)
       const { data, error } = await supabase
         .from('job_raw').select('id, job_url, title, company, description, posted_date, raw_data')
-        .in('job_url', rawRows.map((r) => r.job_url))
+        .eq('user_id', USER_ID).in('job_url', rawRows.map((r) => r.job_url))
       if (error) throw new Error(`job_raw reselect failed: ${error.message}`)
+      if (data?.length !== rawRows.length) throw new Error('Incomplete owner-scoped raw batch')
       batchRaw = (data ?? []) as RawJobLite[]
     }
 

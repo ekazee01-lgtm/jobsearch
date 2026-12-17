@@ -83,14 +83,14 @@ ${snippet}`,
       signal: controller.signal,
     })
     if (!response.ok) {
-      console.error(`reply classification failed: HTTP ${response.status}: ${await response.text()}`)
+      console.error(`reply classification failed: HTTP ${response.status}`)
       return null
     }
     const result = await response.json()
     if (result.choices?.[0]?.finish_reason === 'length') return null
     return parseReplyClassification(result.choices?.[0]?.message?.content ?? '{}')
   } catch (error) {
-    console.error('reply classification error:', error)
+    console.error('reply classification error')
     return null
   } finally {
     clearTimeout(timer)
@@ -104,16 +104,22 @@ serve(async (req) => {
 
   try {
     const userId = Deno.env.get('USER_ID')
-    const apiKey = Deno.env.get('OPENAI_API_KEY')
+    const apiKey = Deno.env.get('JOB_SEARCH_AI_ENABLED') === 'true' ? Deno.env.get('OPENAI_API_KEY') : undefined
     if (!userId) throw new Error('Missing USER_ID')
-    if (!apiKey) throw new Error('Missing OPENAI_API_KEY')
 
     const model = Deno.env.get('AI_SCORING_MODEL') || 'gpt-5.4-nano'
     const supabase = createAdminClient()
     const payload = await req.json().catch(() => ({}))
     const inbound: InboundReply[] = Array.isArray(payload?.emails) ? payload.emails : []
+    const preview = payload?.preview === true
+    let alertsSkipped = 0
     const unique = new Map<string, InboundReply>()
     for (const reply of inbound) {
+      const sender = (extractEmailAddress(reply.from) || '').toLowerCase()
+      if (['donotreply@match.indeed.com','jobalerts-noreply@linkedin.com','jobs-noreply@linkedin.com','alert@indeed.com','noreply@ziprecruiter.com'].includes(sender)) {
+        alertsSkipped++
+        continue
+      }
       if (reply.id && !unique.has(reply.id)) unique.set(reply.id, reply)
     }
     const withIds = [...unique.values()]
@@ -121,6 +127,7 @@ serve(async (req) => {
       return jsonResponse({
         success: true,
         emails_received: inbound.length,
+        alerts_skipped: alertsSkipped,
         processed: 0,
         recorded: 0,
         status_changes: 0,
@@ -169,14 +176,15 @@ serve(async (req) => {
 
     let recorded = 0
     let unchanged = 0
-    let failed = 0
+    let manual = 0
     let matched = 0
     for (const reply of fresh) {
       const snippet = trimReplyBody(reply.body)
-      const classification = await classifyReply(reply, snippet, apiKey, model)
-      if (!classification) {
-        failed++
-        continue
+      const verdict = apiKey && !preview ? await classifyReply(reply, snippet, apiKey, model) : null
+      if (!verdict) manual++
+      const classification: ClassificationResult = verdict ?? {
+        classification: 'other', confidence: 0, company_hint: '', role_hint: '',
+        rationale: 'Manual review needed. AI classification unavailable. Check the original message in Gmail.',
       }
 
       const fromEmail = extractEmailAddress(reply.from)
@@ -193,6 +201,7 @@ serve(async (req) => {
       }, (jobs ?? []) as JobCandidate[])
       if (correlation.jobId) matched++
 
+      if (preview) continue
       const receivedAt = reply.receivedAt &&
           !Number.isNaN(Date.parse(reply.receivedAt))
         ? new Date(reply.receivedAt).toISOString()
@@ -231,9 +240,12 @@ serve(async (req) => {
       processed: fresh.length,
       recorded,
       unchanged,
-      failed,
+      failed: 0,
+      preview,
+      alerts_skipped: alertsSkipped,
+      manual_review: manual,
       matched,
-      unmatched: recorded + unchanged - matched,
+      unmatched: fresh.length - matched,
       status_changes: 0,
       outward_actions: 0,
     }

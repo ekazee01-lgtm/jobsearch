@@ -15,7 +15,8 @@ export const RELEVANT_KEYWORDS = [
   'ai onboarding', 'ai solutions', 'ai coach', 'digital adoption', 'enablement',
   'trust and safety', 'policy operations', 'ai policy', 'responsible ai', 'ai governance',
   'content moderation', 'ai program', 'ai project', 'ai delivery', 'ai product operations',
-  'annotation', 'annotator', 'human feedback', 'model trainer', 'legal ai', 'harvey',
+  'annotation', 'annotator', 'human feedback', 'model trainer', 'legal ai', 'harvey', 'copilot', 'llms', 'trust & safety',
+  'legal tech', 'legal technology', 'legal software', 'legal systems', 'legal system', 'imanage', 'netdocuments',
 ]
 
 export function matchKeywords(text: string, keywords: string[]): string[] {
@@ -41,7 +42,7 @@ export function isExcludedTitle(title: string): boolean {
   const aiEngineerException = /\bai\s+(implementation|enablement)\s+engineer\b/i.test(title)
   if (!aiEngineerException && EXCLUDED_TITLE_PATTERNS.some((re) => re.test(title))) return true
   if (EXCLUDED_PROFESSION_PATTERNS.some((re) => re.test(title))) return true
-  if (/\banalyst\b/i.test(title) && !/\bai\b|artificial intelligence/i.test(title)) return true
+  if (/\banalyst\b/i.test(title) && !/\bai\b|artificial intelligence|model evaluation|rlhf|\bllms?\b|genai/i.test(title)) return true
   return false
 }
 
@@ -87,7 +88,7 @@ export function parseScoreVerdicts(content: string, candidateCount: number): Map
   try {
     parsed = JSON.parse(content)
   } catch {
-    console.error('LLM scoring returned invalid JSON:', content.slice(0, 300))
+    console.error('LLM scoring returned invalid JSON')
     return null
   }
   if (!Array.isArray(parsed.scores) || parsed.scores.length !== candidateCount) {
@@ -98,7 +99,7 @@ export function parseScoreVerdicts(content: string, candidateCount: number): Map
   const verdicts = new Map<number, LlmVerdict>()
   for (const s of parsed.scores) {
     if (!Number.isInteger(s.i) || s.i < 0 || s.i >= candidateCount || !Number.isFinite(s.score) || verdicts.has(s.i)) {
-      console.error('LLM scoring returned an invalid or duplicate candidate index:', JSON.stringify(s).slice(0, 300))
+      console.error('LLM scoring returned an invalid or duplicate candidate index')
       return null
     }
     verdicts.set(s.i, {
@@ -175,7 +176,7 @@ ${JSON.stringify(items)}`,
       signal: controller.signal,
     })
     if (!res.ok) {
-      console.error(`LLM scoring failed: HTTP ${res.status}: ${await res.text()}`)
+      console.error(`LLM scoring failed: HTTP ${res.status}`)
       return null
     }
     const result = await res.json()
@@ -216,6 +217,72 @@ export interface RawJobLite {
   raw_data: Record<string, unknown>
 }
 
+// Keep this pure function identical in the independently deployed digest bundle.
+function screenListing(title: string, description: string | null, posted: string | null, meta: Record<string, unknown> = {}, now = Date.now()) {
+  const clean = (s: string) => s.replace(/<[^>]*>|&nbsp;/gi, ' ').replace(/[\u2010-\u2015-]/g, ' ').replace(/\s+/g, ' ').trim()
+  const role = clean(title)
+  const body = clean(description ?? '')
+  const loc = clean(String(meta.location ?? ''))
+  const work = clean(String(meta.workplace ?? ''))
+  const kind = clean(String(meta.employment ?? ''))
+  const text = role + ' ' + body
+  const place = loc + ' ' + work + ' ' + role
+  const dfw = /\b(dallas|fort worth|dfw|plano|frisco|irving|denton|richardson|addison|lewisville|mckinney|grapevine|arlington,? tx)\b/i.test(place)
+  const inUS = /\b(us|usa|united states|texas|tx|nationwide|worldwide|anywhere in the world|north america|americas)\b/i.test(place.replace(/U\.S\./ig,'US'))
+  const remote = /^(?:WeWorkRemotely|Remotive|Himalayas)/i.test(String(meta.feed ?? '')) || /\b(remote|work from home|work from anywhere|fully distributed)\b/i.test(place) ||
+    /\b(fully remote|100% remote|remote (position|role|job|anywhere|within|across|in the us)|work from anywhere)\b/i.test(body)
+  const language = role.match(/\b(Portuguese|French|Spanish|German|Italian|Japanese|Mandarin|Korean|Dutch|Arabic|Hindi)\s+(?:speaking|fluency|required)\b/i) ||
+    body.match(/\b(?:fluency in|must (?:be fluent in|speak)|proficiency in) (Portuguese|French|Spanish|German|Italian|Japanese|Mandarin|Korean|Dutch|Arabic|Hindi)\b/i)
+  const office = /\b(on ?site|in office|hybrid)\b/i.test(place) && !/\bremote\b/i.test(place)
+  const local = /\b(tx|texas)\b/i.test(place)
+  const geo = (language ? 'Check ' + language[1] + ' · ' : '') + (dfw ? (remote ? 'DFW · remote' : 'Dallas–Fort Worth') : remote && local ? 'Texas remote' : remote && inUS ? 'Remote · check states' : remote ? 'Remote · check Texas' : 'Check location')
+  const months = text.match(/\b(\d{1,2})\s*(?:to\s*(?:\d{1,2})\s*)?\+?\s*months?\s*(?:contract|assignment|engagement|project|term)\b|\b(?:contract|duration|term)\s*(?:of|:|for)?\s*(\d{1,2})\s*\+?\s*months?\b/i)
+  const length = months ? Number(months[1] ?? months[2]) : 0
+  const long = length >= 3 || /\b(long term contract|year long contract|contract to hire|one year contract|12 month renewable)\b/i.test(text)
+  const contract = !!length || long || /contract/i.test(kind) || /\b(contractor|contract role|contract position|job type: contract|fixed term)\b/i.test(text) || /\bcontract\b/i.test(role) && !/\bcontract (management|lifecycle|intelligence|automation)\b/i.test(role)
+  const full = /^full ?time$/i.test(kind) || /\b(full ?time|permanent role|permanent position)\b/i.test(text)
+  const terms = long ? (length ? length + ' month contract' : 'Longer contract') : contract ? 'Verify contract term' : full ? 'Full time' : 'Verify employment type'
+  const hours = (now - Date.parse(posted ?? '')) / 3600000
+  const fresh = hours >= 0 && hours <= 72
+  const date = fresh ? 'Posted within 72h' : hours >= 0 ? 'Posted ' + Math.floor(hours/24) + 'd ago' : 'Date unverified'
+  let block = ''
+  const mandatory = /\b(?:must (?:hold|have|possess|be)(?: an?| the)?|requires?(?: an?)?|mandatory:?)\s+(?:active |current |valid |unrestricted )?(?:j\.?d\.?|law degree|admission to the bar|licensed attorney|licensed physician|registered nurse|cpa|ph\.?d\.?|medical license|security clearance|secret clearance|ts\/sci)\b|\b(?:j\.?d\.?|law degree|ph\.?d\.?|cpa|bar admission|medical license|active security clearance|ts\/sci|rn license)\s+(?:is )?(?:strictly )?(?:required|mandatory)\b|\bmust be licensed to practice law\b/i
+  const legalText = text.replace(/\bJ\.?D\.?(?=\s|\)|,|$)/gi,'JD')
+  const legalLicense = /\b(?:juris doctor(?:ate)?|jd|law degree)\b.{0,150}\b(?:admission to (?:at least one|an? (?:state |us )?|the )? ?bar|admitted to (?:the |a )?(?:state )?bar|active bar membership|member in good standing)\b/i.test(legalText) ||
+    /\b(?:juris doctor(?:ate)?(?: \(jd\))?|jd(?: degree)?|bar membership|bar admission|admission to (?:at least one |the |a )?bar) (?:is )?(?:mandatory|required)\b|\b(?:must (?:have|hold|possess)|requires?) (?:a |an )?(?:jd|juris doctor(?:ate)?|law degree|bar membership)\b/i.test(legalText)
+  const requiredDegree = /\b(?:must have|requires?|minimum qualification:?) (?:an? )?(?:bachelor'?s?|master'?s?|graduate|advanced) (?:degree )?in (?:computer science|electrical engineering|computer engineering|medicine|nursing|law)\b(?![^.]{0,90}(?:or equivalent|or related|or similar|or comparable|or a related))/i.test(body)
+  // Residency restrictions differ from a request to work Eastern or Pacific hours.
+  const zoneRestricted = /\b(?:located|based|reside|live|residing|living) (?:only )?(?:in|within) (?:the )?(?:eastern|pacific|mountain) time ?zone\b(?!\s*(?:or|and|\/|,)\s*(?:the )?central)/i.test(body)
+  const audit = /\b\d+\+? years (?:of (?:experience )?)?(?:in|with) (?:public accounting|internal audit|sox audit)\b/i.test(body) && /\bsox\b/i.test(body)
+  if (mandatory.test(text.replace(/\b(?:not required|no (?:active )?(?:security clearance|JD|CPA|PhD|law degree) required)\b/gi,'')) || audit || requiredDegree || legalLicense || /\b(active (?:secret|top secret) clearance|licensed attorney|board certified physician)\b/i.test(role)) block = 'mandatory credential or specialist background'
+  else if (zoneRestricted || /\b(?:excluding|except|not (?:available|open) (?:in|to)|cannot (?:hire|employ) in|excludes)\s+(?:residents of |candidates in )?(?:texas|tx)\b/i.test(text + ' ' + loc) ||
+    /\b(?:uk|canada|emea|australia|europe|india|california|new york|nyc|florida|washington state|massachusetts|ca|ny) only\b/i.test(place + ' ' + body) ||
+    (!dfw && (/\b(?:must (?:reside|live|be (?:based|located)) in|hybrid in|on site in) (?:san francisco|new york|boston|seattle|chicago|london|austin|california|canada|the uk)\b/i.test(text) ||
+    office && (!!loc || /\b(new york|boston|san francisco|nyc|chicago|austin|seattle|houston)\b/i.test(role)) ||
+    (!inUS && /\b(london|canada|australia|emea|europe|austria|germany|india|uk|united kingdom|singapore|toronto|sydney|ireland|france|japan|brazil|apac|latam)\b/i.test(place)) ||
+    (meta.direct === true && !local && !(/\b(worldwide|global|anywhere)\b/i.test(place) || remote && (inUS || !loc || /^remote$/i.test(loc))))))) block = 'location restriction'
+  else if (hours > 504) block = 'older than 21 days'
+  else if (/^(?:part ?time|intern|temporary|internship)$/i.test(kind) || /\b(part time|short term|temporary|freelance gig|per task|internship)\b/i.test(role) ||
+    /\b(job type: (?:temporary|part time)|paid per task|pay per task|short term contract|[1-8] weeks? (?:contract|assignment)|this is a part time (?:position|role))\b/i.test(body) || (length > 0 && length < 3)) block = 'short or casual work'
+  const focus = /\b(ai enablement|ai adoption|ai implementation|ai deployment|legal agentic|legal technology|ai training|digital adoption|ai workflow|imanage|netdocuments|model evaluation)\b/i.test(role)
+  const rank = (language ? -20 : 0) + (fresh ? 6 : 0) + (dfw || remote && inUS ? 5 : remote ? 2 : 0) + (long || full && !contract ? 4 : 0) + (focus ? 4 : 0) + (meta.direct === true ? 1 : 0)
+  return {block, rank, geo, terms, date, fresh}
+}
+
+// Explicit manual-review lane. No numeric AI score is assigned.
+export function reviewByTitle(row: RawJobLite): boolean {
+  const t = row.title.replace(/[-–—/]/g, ' ')
+  if (/\b(in (london|canada|australia|india|germany|uk)|uk only|canada only|australia only|emea only)\b/i.test(t)) return false
+  if (!row.company.trim() || /^unknown$/i.test(row.company) || isExcludedTitle(t)) return false
+  if (/\b(medical physicist|tax|accounting|auditing|actuary|ngspice|intern(ship)?|commission only|gig|developer|account executive|per task|sales representative)\b/i.test(t)) return false
+  const ai = /\b(ai|artificial intelligence|genai|llms?|generative ai|agentic|rlhf|copilot)\b/i.test(t)
+  const work = /\b(adoption|enablement|implementation|delivery|deployment|training|trainer|coach|consultant|consulting|operations|program|project|quality|evaluation|evaluator|governance|red team|workflow|automation|safety|strategist|strategy|prompt|onboarding)\b/i.test(t)
+  const targeted = row.raw_data?.direct === true && /\b(implementation|technical adoption|customer education|customer enablement|customer training|customer onboarding|deployment manager|deployment strategist|solutions consultant|automation strategist|technical enablement|learning and development)\b/i.test(t)
+  const legalCS = /^(Harvey|Legora|Ironclad)$/i.test(row.company) && /\bcustomer success manager\b/i.test(t)
+  const wanted = legalCS || targeted || (ai && work) || /\b(model evaluation|rlhf|digital adoption|trust (and|&) safety|prompt engineer|n8n|legal (tech(nology)?|software|systems?) (training|trainer|implementation|consultant)|imanage|netdocuments)\b/i.test(t)
+  return wanted && !screenListing(row.title, row.description, row.posted_date, row.raw_data).block
+}
+
 export interface PromoteResult {
   keyword_filtered_out: number
   heuristic_filtered_out: number
@@ -236,12 +303,14 @@ export async function promoteRawJobs(
   sourceLabel: string,
 ): Promise<PromoteResult> {
   // Keyword pre-filter
-  const keywordPassed = insertedRaw
+  const keywordPassed = openaiApiKey ? insertedRaw
     .map((row) => ({ row, matched: matchKeywords(`${row.title} ${row.description ?? ''}`, RELEVANT_KEYWORDS) }))
-    .filter(({ matched }) => matched.length > 0)
+    .filter(({ row, matched }) => matched.length > 0 || reviewByTitle(row))
+    : insertedRaw.filter(reviewByTitle).map(row => ({row, matched:matchKeywords(row.title, RELEVANT_KEYWORDS)}))
 
   // Noise + hard-exclusion heuristics
   const candidates = keywordPassed.filter(({ row, matched }) => {
+    if (openaiApiKey && screenListing(row.title, row.description, row.posted_date, row.raw_data).block) return false
     if (looksNonEnglish(row.title)) return false
     if (isExcludedTitle(row.title)) return false
     if (row.company === 'Unknown' && matched.length < 2) return false
@@ -258,8 +327,9 @@ export async function promoteRawJobs(
   let duplicatesSkipped = 0
   let freshCandidates = candidates
   {
-    const { data: existing } = await supabase
+    const { data: existing, error: lookupError } = await supabase
       .from('job_applications').select('company, role').eq('user_id', userId)
+    if (lookupError) throw new Error("Duplicate check failed")
     const seen = new Set((existing ?? []).map((e) => dedupKey(e.company ?? '', e.role ?? '')))
     freshCandidates = candidates.filter(({ row }) => {
       const key = dedupKey(row.company, row.title)
@@ -287,18 +357,19 @@ export async function promoteRawJobs(
   const promotable = freshCandidates
     .map(({ row, matched }, i) => {
       const verdict = verdicts?.get(i) ?? null
-      const base = verdict ? verdict.score : Math.min(10, matched.length + 2)
+      const base = verdict?.score ?? 0
       const tier = verdict?.tier ?? '0'
       const emp = employerBonus(row.company)
       const bonusApplies = emp.flag && (tier === '1' || tier === '2')
       const bonus = bonusApplies ? emp.bonus : 0
       const score = Math.min(10, base + bonus)
+      const screen = screenListing(row.title, row.description, row.posted_date, row.raw_data)
       const reason = verdict
         ? `${scoringModel} (tier ${tier}${bonusApplies ? `, +${bonus} ${emp.group}` : ''}): ${verdict.reason}`
-        : `Keyword match: ${matched.join(', ')}`
-      return { row, matched, score, reason, tier, employer: { ...emp, bonusApplies } }
+        : 'Manual review · ' + [screen.geo, screen.terms, screen.date].join(' · ')
+      return { row, matched, score: verdict ? score : null, reason, tier, employer: { ...emp, bonusApplies } }
     })
-    .filter(({ score }) => score >= scoreThreshold)
+    .filter(({ row, score }) => score === null ? reviewByTitle(row) : score >= scoreThreshold)
 
   let promoted = 0
   if (promotable.length > 0) {
@@ -318,6 +389,12 @@ export async function promoteRawJobs(
       ai_reasoning: reason,
       raw_data: {
         source_job_id: row.id,
+        screening_version: 2,
+        feed: row.raw_data?.feed ?? sourceLabel,
+        location: row.raw_data?.location ?? null,
+        workplace: row.raw_data?.workplace ?? null,
+        employment: row.raw_data?.employment ?? null,
+        direct: row.raw_data?.direct === true,
         matched_keywords: matched,
         tier,
         employer_group: employer.group,
@@ -336,7 +413,7 @@ export async function promoteRawJobs(
   return {
     keyword_filtered_out: insertedRaw.length - keywordPassed.length,
     heuristic_filtered_out: keywordPassed.length - candidates.length,
-    llm_scoring: verdicts === null ? 'fallback-keyword' : scoringModel,
+    llm_scoring: verdicts === null ? 'title-rules' : scoringModel,
     scoring_failed: scoringFailed,
     duplicates_skipped: duplicatesSkipped,
     promoted_to_review: promoted,
